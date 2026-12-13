@@ -9,14 +9,35 @@ logins on Supabase Auth for now.
 | --- | --- |
 | Shared data (catalogue + reference tables) as static files | Done. Exported at build time into `/data`; the site reads it from there. |
 | D1 schema for user data | Done. Applied to `devidex` (production) and `devidex-preview` (branch builds), both in Western Europe. |
-| Worker API: logins, permission checks, first routes | Done. `/api/health`, `/api/me`, `/api/profiles/:username`, `/api/collection`, `/api/trade-list`. |
+| Worker API | Done. Every database function the site used, plus the table reads and writes it made directly. `POST /api/rpc/:name`. |
+| Live updates (chat, badges) | Done. A Durable Object per signed-in person, replacing Supabase Realtime. `GET /api/live`. |
+| Site switched to `/api` for user data | Done, on this branch. |
 | Copy script, Supabase → D1 | Done. `scripts/copy-supabase-to-d1.mjs`. Not run against real data yet. |
-| The rest of the API (see below) | Not started. |
-| Switching the site's user-data calls from Supabase to `/api` | Not started. |
-| Cutover | Not started. |
+| Cutover | Not started. See below. |
 
-The live site still reads and writes all user data in Supabase. Nothing in
-D1 is used yet, so there is nothing to roll back.
+Until this branch is merged, the live site still reads and writes all user
+data in Supabase. Nothing in D1 is used yet, so there is nothing to roll back.
+
+## What stays on Supabase (for now)
+
+- **Logins** (Supabase Auth). The browser keeps its Supabase session and
+  sends the access token to the Worker.
+- **Avatars** (the `avatars` Storage bucket). Its rules only check that you
+  write inside your own folder, so they don't depend on the tables that moved.
+  Moving them to R2 needs a card on the Cloudflare account, even on the free
+  tier.
+- **The catalogue's editing copy.** The Admin page's data tools still write
+  Pokémon, games and reference data to Supabase, and each build exports them
+  to static files. Those tools check `is_admin()` against Supabase's own
+  `profiles` table, so **don't drop Supabase's `profiles` table** after
+  cutover; the other user tables can go.
+- **Account deletion, step two.** The Worker deletes your D1 data, then
+  Supabase's `delete_own_account` deletes the login.
+
+**Free-plan pausing.** Supabase pauses a free project after about a week with
+no activity, which takes logins down with it (it happened in December 2026).
+Logins count as activity, so a site people use stays awake, but a quiet week
+still risks it. Moving logins off Supabase removes the risk for good.
 
 ## How the pieces fit
 
@@ -24,51 +45,43 @@ D1 is used yet, so there is nothing to roll back.
   It reads the shared tables from Supabase with the public key, checks every
   row count, and writes JSON into `public/data` (catalogue, reference tables,
   and learnsets split per Pokémon and per move). `src/lib/staticData.ts` loads
-  them. Until the Admin data tools stop writing to Supabase, Supabase stays
-  the source and each deploy re-exports. Afterwards: run the export once,
-  commit `public/data`, remove it from `.gitignore`, and delete the script.
+  them.
 - **Worker.** `worker/index.ts`. Only `/api/*` runs it (`run_worker_first`);
   every page and data file is served straight from the static assets.
-- **Logins.** The browser keeps using Supabase Auth and sends its access token
-  as `Authorization: Bearer …`. `worker/auth.ts` verifies it against
-  Supabase's published ES256 keys, so the Worker needs no secret.
-- **Permissions.** D1 has no row-level security. Every route filters on the
-  verified user id, and validates Pokémon ids against the static catalogue.
+- **Database functions.** `worker/rpc/*.ts`, one file per area. Each takes the
+  same arguments as its Postgres original (in `supabase/migrations`) and
+  returns the same shape, with the same error messages, so `src/lib/*` only
+  changed where it sends the call (`src/lib/api.ts`). Restoring a backup is
+  one function for all four backup versions.
+- **Logins.** `worker/auth.ts` verifies the Supabase token against Supabase's
+  published ES256 keys, so the Worker needs no secret.
+- **Permissions.** D1 has no row-level security. Every function filters on the
+  verified user id and checks admin rights itself; ids are checked against the
+  static catalogue.
 - **Profiles.** Created on a user's first API call from their sign-up
   metadata, replacing Supabase's `handle_new_user` trigger.
+- **Live updates.** `worker/live.ts`. Each signed-in person has one Durable
+  Object; their tabs hold a WebSocket to it (`src/lib/live.ts`), with the token
+  passed in the subprotocol list since browsers can't set headers on a
+  WebSocket. When a function changes something someone should see, it queues
+  an event and the Worker hands it to their object after replying. Sockets
+  hibernate, so idle connections cost nothing.
 
-## Still to build
+## Cutover
 
-Each item replaces Supabase calls the site makes today.
+1. Try the preview with two accounts first: sign in, tick a Pokémon, chat,
+   post in the forums. (Previews use their own empty D1 database.)
+2. Pick a quiet evening. Anything people do on the live site between the copy
+   and the merge would be lost, so do these two steps back to back.
+3. Run the copy script (below) with `--replace`.
+4. Merge the pull request. Cloudflare deploys `main`.
+5. Check sign-in, ticking a Pokémon, chat and the forums on the live site.
+6. Keep Supabase's user tables untouched for a couple of weeks as a fallback,
+   then drop them, except `profiles` (see above). Supabase Auth stays.
 
-1. **Collections:** collection views and presets
-   (`activate_own_collection_view`, `update_own_active_collection_definition`),
-   form preferences, game dex progress and activity.
-2. **Account:** profile edits, username check, avatars (move the Supabase
-   `avatars` bucket to R2), export (`export_own_collection_v4`), restore
-   (collapse the four `restore_own_collection*` functions into one route that
-   upgrades old backups first), delete account, clear progress.
-3. **Friends and blocks:** requests, accept, remove, block, unblock,
-   relationship lookups, compare collections.
-4. **Chat:** conversations, members, messages, unread counts, read markers.
-   Live updates need a Durable Object per conversation (WebSockets with
-   hibernation) in place of Supabase Realtime.
-5. **Forums:** categories, posts, comments, votes, admin pin/lock/remove.
-6. **Reports and moderation:** submit and resolve, plus the mute and ban
-   tools from the backlog.
-7. **Bank tools:** checklist, ribbon plans, "last chance" list and its admin
-   editor.
-8. **Admin data tools:** write catalogue changes to files instead of
-   Supabase tables.
-
-## Cutover, when everything above is done
-
-1. Pick a quiet evening. Put the site in read-only mode for the copy.
-2. Run the copy script (below) with `--replace`.
-3. Deploy the version of the site that uses `/api` for user data.
-4. Check sign-in, ticking a Pokémon, chat and the forums with two accounts.
-5. Keep Supabase's user tables untouched for a couple of weeks as a fallback,
-   then drop them. Supabase Auth stays.
+**Rolling back** before step 6 means reverting the merge: the site goes back
+to Supabase's tables, which still hold everything up to the copy. Anything
+done on the new version since would need copying back by hand.
 
 ## Running the copy script
 
@@ -89,8 +102,12 @@ would roll everyone back to Supabase's copy.
 
 ## Testing
 
-- `bun test worker`: 18 tests against the real D1 schema with real signed
-  tokens, including forged, tampered and expired ones.
+- `bun test worker` (or `npm test`): 46 tests against the real D1 schema with
+  real signed tokens, including forged, tampered and expired ones, and
+  "someone else can't see or change this" checks for every area.
+- Locally in Cloudflare's runtime: `npm run dev:api` starts the Worker with a
+  local D1 database (real D1 engine, Durable Objects and WebSockets). Logins
+  there still check tokens against Supabase.
 - Branch builds on Cloudflare run the static export against the real data and
   fail if any table comes back short.
 

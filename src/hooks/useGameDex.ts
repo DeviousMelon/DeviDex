@@ -14,7 +14,7 @@ import {
   speciesById,
 } from '../lib/staticData';
 import { useOrderedSaves } from '../lib/orderedSaves';
-import { clearProgressRow } from '../lib/progressRows';
+import { apiCall } from '../lib/api';
 import type {
   FormCategory,
   GameDexCatalogEntry,
@@ -84,7 +84,6 @@ type RawAvailableForm = {
   }>;
 };
 
-const PAGE_SIZE = 500;
 const baseKey = (speciesId: number) => `species:${speciesId}`;
 const formKey = (formId: number) => `form:${formId}`;
 
@@ -300,35 +299,14 @@ export function useGameDex(setSlug: string | undefined, preferredGameSlug?: stri
 
     const nextProgress: Record<string, GameDexEntryProgress> = {};
     if (user) {
-      const baseRows: RawBaseProgress[] = [];
-      for (let from = 0; ; from += PAGE_SIZE) {
-        const { data, error: progressError } = await supabase
-          .from('game_collection_progress')
-          .select('species_id, normal_owned, shiny_owned')
-          .eq('user_id', user.id)
-          .eq('game_id', selected.id)
-          .order('species_id', { ascending: true })
-          .range(from, from + PAGE_SIZE - 1);
-        if (progressError) { setError(progressError.message); setLoading(false); return; }
-        const page = (data ?? []) as RawBaseProgress[];
-        baseRows.push(...page);
-        if (page.length < PAGE_SIZE) break;
-      }
-
-      const formRows: RawFormProgress[] = [];
-      for (let from = 0; ; from += PAGE_SIZE) {
-        const { data, error: progressError } = await supabase
-          .from('game_form_collection_progress')
-          .select('form_id, normal_owned, shiny_owned')
-          .eq('user_id', user.id)
-          .eq('game_id', selected.id)
-          .order('form_id', { ascending: true })
-          .range(from, from + PAGE_SIZE - 1);
-        if (progressError) { setError(progressError.message); setLoading(false); return; }
-        const page = (data ?? []) as RawFormProgress[];
-        formRows.push(...page);
-        if (page.length < PAGE_SIZE) break;
-      }
+      const [baseResult, formResult] = await Promise.all([
+        apiCall<RawBaseProgress[]>('get_my_progress', { kind: 'game', game_id: selected.id }, []),
+        apiCall<RawFormProgress[]>('get_my_progress', { kind: 'game_form', game_id: selected.id }, []),
+      ]);
+      const progressError = baseResult.error ?? formResult.error;
+      if (progressError) { setError(progressError); setLoading(false); return; }
+      const baseRows = baseResult.data;
+      const formRows = formResult.data;
 
       for (const row of baseRows) nextProgress[baseKey(row.species_id)] = { normalOwned: row.normal_owned, shinyOwned: row.shiny_owned };
       for (const row of formRows) nextProgress[formKey(row.form_id)] = { normalOwned: row.normal_owned, shinyOwned: row.shiny_owned };
@@ -379,8 +357,6 @@ export function useGameDex(setSlug: string | undefined, preferredGameSlug?: stri
       return { error: null };
     }
 
-    const client = supabase;
-    const userId = user.id;
     const gameId = selectedGame.id;
     const setId = game.id;
 
@@ -389,50 +365,17 @@ export function useGameDex(setSlug: string | undefined, preferredGameSlug?: stri
       before,
       next,
       async () => {
-        // Keep the two progress-table writes in explicit branches. Supabase's
-        // generated overloads can then validate each payload instead of trying to
-        // reconcile a union containing either species_id or form_id.
         // Not owned at all = no row. Rows with a note are kept but marked
         // unowned, so a note is never lost and nothing reappears ticked.
-        const nothingOwned = !normalOwned && !shinyOwned;
-        const { error: saveError } = entry.formId == null
-          ? nothingOwned
-            ? await clearProgressRow(client, 'game_collection_progress', {
-                user_id: userId,
-                game_id: gameId,
-                species_id: entry.speciesId,
-              })
-            : await client.from('game_collection_progress').upsert({
-                user_id: userId,
-                game_id: gameId,
-                species_id: entry.speciesId,
-                normal_owned: normalOwned,
-                shiny_owned: shinyOwned,
-              }, { onConflict: 'user_id,game_id,species_id' })
-          : nothingOwned
-            ? await clearProgressRow(client, 'game_form_collection_progress', {
-                user_id: userId,
-                game_id: gameId,
-                form_id: entry.formId,
-              })
-            : await client.from('game_form_collection_progress').upsert({
-                user_id: userId,
-                game_id: gameId,
-                form_id: entry.formId,
-                normal_owned: normalOwned,
-                shiny_owned: shinyOwned,
-              }, { onConflict: 'user_id,game_id,form_id' });
-        if (saveError) return { error: saveError.message };
+        const { error: saveError } = await apiCall('set_progress', entry.formId == null
+          ? { kind: 'game', game_id: gameId, species_id: entry.speciesId, normal_owned: normalOwned, shiny_owned: shinyOwned }
+          : { kind: 'game_form', game_id: gameId, form_id: entry.formId, normal_owned: normalOwned, shiny_owned: shinyOwned }, null);
+        if (saveError) return { error: saveError };
 
         // The "last played" timestamp is a nice-to-have. The progress above is
         // already saved, so a failure here must not untick the tile.
-        const { error: activityError } = await client.from('game_dex_activity').upsert({
-          user_id: userId,
-          set_id: setId,
-          game_id: gameId,
-          last_activity_at: new Date().toISOString(),
-        }, { onConflict: 'user_id,set_id' });
-        if (activityError) console.warn('Could not update Game Dex activity:', activityError.message);
+        const { error: activityError } = await apiCall('touch_game_dex', { set_id: setId, game_id: gameId }, null);
+        if (activityError) console.warn('Could not update Game Dex activity:', activityError);
 
         return { error: null };
       },

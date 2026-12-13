@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { trackableFormsWithSpecies } from '../lib/staticData';
 import { useOrderedSaves } from '../lib/orderedSaves';
-import { clearProgressRow } from '../lib/progressRows';
+import { apiCall } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { useGuestProgress } from '../context/GuestProgressContext';
 import { useFormPreferences } from '../context/FormPreferencesContext';
@@ -65,9 +65,6 @@ export function useDexCatalog() {
     setLoading(true);
     setError(null);
 
-    // Progress rows still come from the database, which caps each response.
-    const PAGE_SIZE = 500;
-
     // The catalogue is a static file now (see lib/staticData.ts).
     let allCatalogRows: RawCatalogRow[];
     try {
@@ -104,26 +101,16 @@ export function useDexCatalog() {
     setAllCatalog(normalized);
 
     if (user) {
-      const allProgressRows: RawProgressRow[] = [];
-
-      for (let from = 0; ; from += PAGE_SIZE) {
-        const to = from + PAGE_SIZE - 1;
-        const { data, error: progressError } = await supabase
-          .from('collection_progress')
-          .select('form_id, normal_owned, shiny_owned')
-          .eq('user_id', user.id)
-          .order('form_id', { ascending: true })
-          .range(from, to);
-
-        if (progressError) {
-          setError(progressError.message);
-          setLoading(false);
-          return;
-        }
-
-        const page = (data ?? []) as RawProgressRow[];
-        allProgressRows.push(...page);
-        if (page.length < PAGE_SIZE) break;
+      // The Worker returns every row at once (no 1,000-row cap to page around).
+      const { data: allProgressRows, error: progressError } = await apiCall<RawProgressRow[]>(
+        'get_my_progress',
+        { kind: 'national' },
+        [],
+      );
+      if (progressError) {
+        setError(progressError);
+        setLoading(false);
+        return;
       }
 
       setProgress(Object.fromEntries(
@@ -166,29 +153,20 @@ export function useDexCatalog() {
 
     setProgress((current) => ({ ...current, [formId]: next }));
 
-    const client = supabase;
-    const userId = user.id;
-
     return runOrderedSave(
       String(formId),
       before,
       next,
       async () => {
-        // Not owned at all = no row. Keeps the table to what people actually own.
-        // A row with a note is kept (never lose a note) but still has to be
-        // marked unowned, or it would come back ticked on the next load.
-        const { error: saveError } = !normalOwned && !shinyOwned
-          ? await clearProgressRow(client, 'collection_progress', { user_id: userId, form_id: formId })
-          : await client.from('collection_progress').upsert(
-              {
-                user_id: userId,
-                form_id: formId,
-                normal_owned: normalOwned,
-                shiny_owned: shinyOwned,
-              },
-              { onConflict: 'user_id,form_id' },
-            );
-        return { error: saveError ? saveError.message : null };
+        // Not owned at all = no row, unless it has a note (never lose a
+        // note); the Worker handles both cases.
+        const { error: saveError } = await apiCall('set_progress', {
+          kind: 'national',
+          form_id: formId,
+          normal_owned: normalOwned,
+          shiny_owned: shinyOwned,
+        }, null);
+        return { error: saveError };
       },
       (confirmedState) => setProgress((current) => ({ ...current, [formId]: confirmedState })),
     );

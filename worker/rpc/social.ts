@@ -223,7 +223,8 @@ export const update_my_profile: RpcFunction = async (ctx, args) => {
   const avatarPath = args.avatar_path == null ? null : text(args.avatar_path);
   // Avatars stay in Supabase Storage, which only lets you write inside your
   // own folder; the path saved here must point there too.
-  if (avatarPath && !avatarPath.startsWith(`${me}/`)) fail('That profile picture isn’t yours.');
+  const current = await one<{ avatar_path: string | null }>(ctx.env.DB, 'SELECT avatar_path FROM profiles WHERE id = ?', me);
+  if (avatarPath && avatarPath !== current?.avatar_path && !avatarPath.startsWith(`${me}/`)) fail('That profile picture isn’t yours.');
   const friendCode = args.home_friend_code == null ? null : text(args.home_friend_code).trim() || null;
   if (friendCode && friendCode.length > 40) fail('That HOME friend code is too long.');
 

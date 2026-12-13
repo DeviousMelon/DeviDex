@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { ProfileSocialActions } from '../components/ProfileSocialActions';
 import { profileAvatarUrl } from '../lib/profile';
 import { supabase } from '../lib/supabase';
+import { apiCall } from '../lib/api';
 import type { UserProfile } from '../types';
 
 type PublicCollectionSummary = {
@@ -29,12 +30,12 @@ export function PublicProfilePage() {
       // purpose. The browser never receives direct SELECT access to private
       // profile fields or another user's raw collection rows.
       const [profileResult, summaryResult] = await Promise.all([
-        supabase.rpc('get_public_profile', { candidate: username }),
-        supabase.rpc('get_public_collection_summary', { candidate: username }),
+        apiCall<unknown>('get_public_profile', { candidate: username }, null),
+        apiCall<unknown>('get_public_collection_summary', { candidate: username }, null),
       ]);
 
-      if (profileResult.error) console.error('Could not load public profile:', profileResult.error.message);
-      if (summaryResult.error) console.error('Could not load public collection summary:', summaryResult.error.message);
+      if (profileResult.error) console.error('Could not load public profile:', profileResult.error);
+      if (summaryResult.error) console.error('Could not load public collection summary:', summaryResult.error);
 
       const firstProfile = Array.isArray(profileResult.data) ? profileResult.data[0] : profileResult.data;
       const firstSummary = Array.isArray(summaryResult.data) ? summaryResult.data[0] : summaryResult.data;

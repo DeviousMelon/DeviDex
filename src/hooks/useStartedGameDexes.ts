@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { useFormPreferences } from '../context/FormPreferencesContext';
 import { useGuestProgress } from '../context/GuestProgressContext';
 import { supabase } from '../lib/supabase';
+import { apiCall } from '../lib/api';
 import { formsById, loadAvailabilityRows, loadGameDexSetRows, loadGameRows, loadSetEntryRows } from '../lib/staticData';
 import type { FormCategory, StartedGameDex } from '../types';
 
@@ -34,9 +35,9 @@ export function useStartedGameDexes() {
 
       let activities: RawActivity[] = [];
       if (user) {
-        const { data, error } = await supabase.from('game_dex_activity').select('set_id, game_id, last_activity_at').eq('user_id', user.id).order('last_activity_at', { ascending: false });
-        if (error) { console.error(error.message); setLoading(false); return; }
-        activities = (data ?? []) as RawActivity[];
+        const { data, error } = await apiCall<RawActivity[]>('get_my_game_dex_activity', undefined, []);
+        if (error) { console.error(error); setLoading(false); return; }
+        activities = data;
       } else {
         activities = Object.entries(gameDexActivity).map(([setId, gameId]) => ({ set_id: Number(setId), game_id: gameId, last_activity_at: '' }));
       }
@@ -72,10 +73,10 @@ export function useStartedGameDexes() {
       let formProgressRows: RawFormProgress[] = [];
       if (user) {
         const [baseResult, formResult] = await Promise.all([
-          supabase.from('game_collection_progress').select('game_id, species_id, normal_owned, shiny_owned').eq('user_id', user.id).in('game_id', gameIds).or('normal_owned.eq.true,shiny_owned.eq.true'),
-          supabase.from('game_form_collection_progress').select('game_id, form_id, normal_owned, shiny_owned').eq('user_id', user.id).in('game_id', gameIds).or('normal_owned.eq.true,shiny_owned.eq.true'),
+          apiCall<RawProgress[]>('get_my_progress', { kind: 'game', game_ids: gameIds, owned_only: true }, []),
+          apiCall<RawFormProgress[]>('get_my_progress', { kind: 'game_form', game_ids: gameIds, owned_only: true }, []),
         ]);
-        if (baseResult.error || formResult.error) { console.error(baseResult.error?.message ?? formResult.error?.message); setLoading(false); return; }
+        if (baseResult.error || formResult.error) { console.error(baseResult.error ?? formResult.error); setLoading(false); return; }
         progressRows = (baseResult.data ?? []) as RawProgress[];
         formProgressRows = (formResult.data ?? []) as RawFormProgress[];
       } else {

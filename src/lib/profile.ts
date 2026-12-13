@@ -1,4 +1,5 @@
 import { supabase } from './supabase';
+import { apiCall } from './api';
 import type { UserProfile } from '../types';
 
 export const USERNAME_PATTERN = /^[A-Za-z0-9_-]{3,20}$/;
@@ -18,17 +19,11 @@ export async function isUsernameAvailable(username: string) {
   const problem = usernameProblem(username);
   if (problem) return { available: false, error: problem };
 
-  const { data, error } = await supabase.rpc('is_username_available', {
-    candidate: username.trim(),
-  });
-
-  return {
-    available: Boolean(data),
-    error: error?.message ?? null,
-  };
+  const { data, error } = await apiCall<boolean>('is_username_available', { candidate: username.trim() }, false);
+  return { available: Boolean(data), error };
 }
 
-/** Convert an avatar object path into the public URL served by Supabase Storage. */
+/** Avatars stay in Supabase Storage (next to logins); this is their public URL. */
 export function profileAvatarUrl(profile: UserProfile | null | undefined) {
   if (!supabase || !profile?.avatar_path) return null;
 
