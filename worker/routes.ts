@@ -1,18 +1,20 @@
-// The first set of API routes. Each one does its own permission check before
-// touching D1: there is no row-level security in SQLite, so the rule
-// "you can only see and change your own rows" lives here instead, enforced by
-// always filtering on the verified user id.
-//
-// Still to move from Supabase (each was a Postgres function or RLS policy):
-// friends and blocks, chat (with Durable Objects for live updates), forums,
-// reports, collection views and form preferences, game dex progress, Bank
-// tools, account export/restore/delete. See docs/cloudflare-move.md.
+// The plain routes: who am I, and is this deploy healthy. Everything else is
+// a database function in worker/rpc. There is no row-level security in SQLite,
+// so the rule "you can only see and change your own rows" lives in each
+// function instead, enforced by always filtering on the verified user id.
 
 import type { AuthUser } from './auth';
 import { knownFormIds } from './catalog';
-import { HttpError, fromBool, json, nowIso, optionalText, positiveInt, readJson, requireBoolean, toBool } from './http';
+import { HttpError, json, toBool } from './http';
 
-export type Context = { request: Request; env: Env; user: AuthUser | null; params: Record<string, string> };
+export type Context = {
+  request: Request;
+  env: Env;
+  user: AuthUser | null;
+  params: Record<string, string>;
+  /** Keeps work going after the response (live updates). */
+  waitUntil: (promise: Promise<unknown>) => void;
+};
 
 function requireUser(ctx: Context): AuthUser {
   if (!ctx.user) throw new HttpError(401, 'You need to be signed in.');
@@ -81,120 +83,6 @@ export async function ensureProfile(env: Env, user: AuthUser): Promise<ProfileRo
 export async function getMe(ctx: Context) {
   const user = requireUser(ctx);
   return json({ profile: profileJson(await ensureProfile(ctx.env, user)) });
-}
-
-/** What anyone can see of a profile: nothing at all when it's private. */
-export async function getPublicProfile(ctx: Context) {
-  const username = ctx.params.username ?? '';
-  const row = await ctx.env.DB.prepare('SELECT * FROM profiles WHERE lower(username) = lower(?)').bind(username).first<ProfileRow>();
-  if (!row || (!toBool(row.profile_public) && row.id !== ctx.user?.id)) throw new HttpError(404, 'No profile with that username.');
-  return json({
-    profile: {
-      id: row.id,
-      username: row.username,
-      display_name: row.display_name,
-      avatar_path: row.avatar_path,
-      home_friend_code: toBool(row.home_friend_code_public) ? row.home_friend_code : null,
-      created_at: row.created_at,
-    },
-  });
-}
-
-// ---------------------------------------------------------------------------
-// National Dex progress
-
-type ProgressRow = { form_id: number; normal_owned: number; shiny_owned: number; notes: string | null; updated_at: string };
-
-export async function getCollection(ctx: Context) {
-  const user = requireUser(ctx);
-  await ensureProfile(ctx.env, user);
-  const { results } = await ctx.env.DB.prepare(
-    'SELECT form_id, normal_owned, shiny_owned, notes, updated_at FROM collection_progress WHERE user_id = ? ORDER BY form_id',
-  )
-    .bind(user.id)
-    .all<ProgressRow>();
-  return json({
-    progress: results.map((row) => ({ ...row, normal_owned: toBool(row.normal_owned), shiny_owned: toBool(row.shiny_owned) })),
-  });
-}
-
-/**
- * Ticks or unticks one form. Unticking both boxes deletes the row unless it
- * has notes, the same rule as the October "owns nothing" fix, so the table
- * only ever holds Pokémon someone actually has.
- */
-export async function putCollection(ctx: Context) {
-  const user = requireUser(ctx);
-  const formId = positiveInt(ctx.params.formId, 'formId');
-  if (!(await knownFormIds(ctx.env)).has(formId)) throw new HttpError(404, 'That Pokémon form isn’t in the DeviDex catalogue.');
-
-  const body = await readJson<{ normal_owned?: unknown; shiny_owned?: unknown; notes?: unknown }>(ctx.request);
-  const normal = requireBoolean(body.normal_owned, 'normal_owned');
-  const shiny = requireBoolean(body.shiny_owned, 'shiny_owned');
-  const notes = optionalText(body.notes, 'notes', 500);
-
-  await ensureProfile(ctx.env, user);
-  if (!normal && !shiny && !notes) {
-    await ctx.env.DB.prepare('DELETE FROM collection_progress WHERE user_id = ? AND form_id = ?').bind(user.id, formId).run();
-    return json({ progress: null });
-  }
-
-  const row = await ctx.env.DB.prepare(
-    `INSERT INTO collection_progress (user_id, form_id, normal_owned, shiny_owned, notes)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT (user_id, form_id) DO UPDATE SET
-       normal_owned = excluded.normal_owned,
-       shiny_owned = excluded.shiny_owned,
-       notes = excluded.notes,
-       updated_at = ?
-     RETURNING form_id, normal_owned, shiny_owned, notes, updated_at`,
-  )
-    .bind(user.id, formId, fromBool(normal), fromBool(shiny), notes, nowIso())
-    .first<ProgressRow>();
-  return json({ progress: row && { ...row, normal_owned: toBool(row.normal_owned), shiny_owned: toBool(row.shiny_owned) } });
-}
-
-// ---------------------------------------------------------------------------
-// Trade list (spares someone is offering)
-
-type TradeRow = { form_id: number; shiny: number; note: string | null; created_at: string };
-
-export async function getTradeList(ctx: Context) {
-  const user = requireUser(ctx);
-  const { results } = await ctx.env.DB.prepare(
-    'SELECT form_id, shiny, note, created_at FROM trade_list WHERE user_id = ? ORDER BY created_at DESC',
-  )
-    .bind(user.id)
-    .all<TradeRow>();
-  return json({ tradeList: results.map((row) => ({ ...row, shiny: toBool(row.shiny) })) });
-}
-
-export async function putTradeItem(ctx: Context) {
-  const user = requireUser(ctx);
-  const body = await readJson<{ form_id?: unknown; shiny?: unknown; note?: unknown }>(ctx.request);
-  const formId = positiveInt(body.form_id, 'form_id');
-  const shiny = requireBoolean(body.shiny, 'shiny');
-  const note = optionalText(body.note, 'note', 140);
-  if (!(await knownFormIds(ctx.env)).has(formId)) throw new HttpError(404, 'That Pokémon form isn’t in the DeviDex catalogue.');
-
-  await ensureProfile(ctx.env, user);
-  await ctx.env.DB.prepare(
-    `INSERT INTO trade_list (user_id, form_id, shiny, note) VALUES (?, ?, ?, ?)
-     ON CONFLICT (user_id, form_id, shiny) DO UPDATE SET note = excluded.note`,
-  )
-    .bind(user.id, formId, fromBool(shiny), note)
-    .run();
-  return json({ ok: true });
-}
-
-export async function deleteTradeItem(ctx: Context) {
-  const user = requireUser(ctx);
-  const formId = positiveInt(ctx.params.formId, 'formId');
-  const shiny = new URL(ctx.request.url).searchParams.get('shiny') === 'true';
-  await ctx.env.DB.prepare('DELETE FROM trade_list WHERE user_id = ? AND form_id = ? AND shiny = ?')
-    .bind(user.id, formId, fromBool(shiny))
-    .run();
-  return json({ ok: true });
 }
 
 // ---------------------------------------------------------------------------

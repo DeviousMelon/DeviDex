@@ -28,6 +28,12 @@
       "migrations_dir": "d1/migrations"
     }
   ],
+  // Live updates (chat, badges): one Durable Object per signed-in person.
+  // SQLite-backed, which is what the free plan allows.
+  "durable_objects": {
+    "bindings": [{ "name": "LIVE", "class_name": "LiveHub" }]
+  },
+  "migrations": [{ "tag": "live-v1", "new_sqlite_classes": ["LiveHub"] }],
   "vars": {
     "SUPABASE_URL": "https://vzbsgmhheuskpxjixfco.supabase.co"
   },
@@ -43,6 +49,11 @@
         "database_id": "54c3de93-169a-4f90-a69c-166a745e629a"
       }
     ],
+    // Each preview gets its own Durable Object namespace automatically; the
+    // class and migration stay at the top level.
+    "durable_objects": {
+      "bindings": [{ "name": "LIVE", "class_name": "LiveHub" }]
+    },
     "vars": {
       "SUPABASE_URL": "https://vzbsgmhheuskpxjixfco.supabase.co"
     }
