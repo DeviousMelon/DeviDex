@@ -9,6 +9,7 @@ import {
 } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { apiCall } from '../lib/api';
 import type { UserProfile } from '../types';
 
 type AuthResult = { error: string | null };
@@ -41,23 +42,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const currentUserId = useRef<string | null>(null);
 
   // profiles.role is used by the UI to decide whether /admin should render.
-  // IMPORTANT: this is convenience, not the security boundary. PostgreSQL RLS
-  // and column permissions are the actual security boundary.
+  // IMPORTANT: this is convenience, not the security boundary. The Worker
+  // checks the role itself before every admin action.
   async function loadProfile(userId: string) {
     if (!supabase) {
       setProfile(null);
       return;
     }
 
-    // select('*') rather than a column list: RLS already limits this to the
-    // user's own row, and it keeps sign-in working if the site is deployed
-    // before a migration adds a new column (e.g. v1.8's collection_friends_visible).
-    const fetchProfile = () => supabase!
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
-      .single();
-
+    // The Worker creates the profile on first use (Supabase did it with a
+    // sign-up trigger), so this also works for a brand-new account.
+    const fetchProfile = async () => {
+      const result = await apiCall<UserProfile | null>('get_my_profile', undefined, null);
+      if (!result.error && result.data?.id !== userId) return { data: null, error: { message: 'Signed-in account changed.' } };
+      return { data: result.data, error: result.error ? { message: result.error } : null };
+    };
     let { data, error } = await fetchProfile();
 
     // A request sent the instant a token is refreshed can be rejected once
@@ -192,12 +191,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   /**
-   * Account deletion is performed by a tiny SECURITY DEFINER database function.
-   * The browser never receives service-role credentials; the function can only
-   * delete auth.uid(), so a user cannot point it at somebody else's account.
+   * Two steps since the Cloudflare move: the Worker deletes everything of
+   * yours in D1, then a tiny SECURITY DEFINER function on Supabase deletes the
+   * login itself. Neither can be pointed at somebody else's account.
    */
   async function deleteAccount(): Promise<AuthResult> {
     if (!supabase) return { error: 'Supabase has not been configured yet.' };
+    const data = await apiCall('delete_my_data', undefined, null);
+    if (data.error) return { error: data.error };
     const { error } = await supabase.rpc('delete_own_account');
     return { error: error?.message ?? null };
   }

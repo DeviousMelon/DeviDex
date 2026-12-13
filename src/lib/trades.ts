@@ -1,5 +1,4 @@
-import { supabase } from './supabase';
-import { cleanError, NOT_CONFIGURED, type Result, type Row } from './rpc';
+import { callRpc, nothing, rows, type Result, type Row } from './rpc';
 import { toSocialUser, type SocialUser } from './social';
 
 // v1.8: comparing collections with friends and managing your trade list.
@@ -26,32 +25,26 @@ export interface TradeListEntry {
 }
 
 export async function getFriendCompareInfo(username: string): Promise<Result<{ status: CompareStatus; friend: SocialUser | null }>> {
-  if (!supabase) return { data: { status: 'not_friends', friend: null }, error: NOT_CONFIGURED };
-  const { data, error } = await supabase.rpc('get_friend_compare_info', { friend_username: username });
-  if (error) return { data: { status: 'not_friends', friend: null }, error: cleanError(error.message) };
-  const row = (Array.isArray(data) ? data[0] : data) as Row | undefined;
-  return {
-    data: {
-      status: (row?.status as CompareStatus) ?? 'not_friends',
-      friend: row?.user_id ? toSocialUser(row) : null,
+  return callRpc(
+    'get_friend_compare_info',
+    { friend_username: username },
+    (data) => {
+      const row = rows(data)[0];
+      return {
+        status: (row?.status as CompareStatus) ?? 'not_friends',
+        friend: row?.user_id ? toSocialUser(row) : null,
+      };
     },
-    error: null,
-  };
+    { status: 'not_friends' as CompareStatus, friend: null },
+  );
 }
 
-export async function compareCollectionWithFriend(username: string): Promise<Result<CompareRow[]>> {
-  if (!supabase) return { data: [], error: NOT_CONFIGURED };
-
-  // A full Living Dex can exceed PostgREST's default row cap, so page it.
-  const PAGE_SIZE = 1000;
-  const all: CompareRow[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const { data, error } = await supabase
-      .rpc('compare_collection_with_friend', { friend_username: username })
-      .range(from, from + PAGE_SIZE - 1);
-    if (error) return { data: [], error: cleanError(error.message) };
-    const page = (data ?? []) as Row[];
-    all.push(...page.map((row) => ({
+/** The Worker returns the whole comparison at once (no row cap to page around). */
+export function compareCollectionWithFriend(username: string): Promise<Result<CompareRow[]>> {
+  return callRpc<CompareRow[]>(
+    'compare_collection_with_friend',
+    { friend_username: username },
+    (data) => rows(data).map((row) => ({
       formId: Number(row.form_id),
       myNormal: Boolean(row.my_normal),
       myShiny: Boolean(row.my_shiny),
@@ -61,49 +54,35 @@ export async function compareCollectionWithFriend(username: string): Promise<Res
       iOfferShiny: Boolean(row.i_offer_shiny),
       theyOfferNormal: Boolean(row.they_offer_normal),
       theyOfferShiny: Boolean(row.they_offer_shiny),
-    })));
-    if (page.length < PAGE_SIZE) break;
-  }
-  return { data: all, error: null };
+    })),
+    [],
+  );
 }
 
-export async function getMyTradeList(): Promise<Result<TradeListEntry[]>> {
-  if (!supabase) return { data: [], error: NOT_CONFIGURED };
-  const { data, error } = await supabase
-    .from('trade_list')
-    .select('form_id, shiny, note, created_at')
-    .order('created_at', { ascending: false });
-  if (error) return { data: [], error: cleanError(error.message) };
-  return {
-    data: ((data ?? []) as Row[]).map((row) => ({
+export function getMyTradeList(): Promise<Result<TradeListEntry[]>> {
+  return callRpc<TradeListEntry[]>(
+    'get_my_trade_list',
+    undefined,
+    (data) => rows(data).map((row: Row) => ({
       formId: Number(row.form_id),
       shiny: Boolean(row.shiny),
       note: (row.note as string | null) ?? null,
       createdAt: String(row.created_at),
     })),
-    error: null,
-  };
+    [],
+  );
 }
 
-export async function addToTradeList(userId: string, formId: number, shiny: boolean): Promise<Result> {
-  if (!supabase) return { data: null, error: NOT_CONFIGURED };
-  const { error } = await supabase
-    .from('trade_list')
-    .upsert({ user_id: userId, form_id: formId, shiny }, { onConflict: 'user_id,form_id,shiny', ignoreDuplicates: true });
-  return { data: null, error: cleanError(error?.message) };
+// The user id arguments stay for the callers' sake; the Worker only ever
+// changes the signed-in person's own list.
+export function addToTradeList(_userId: string, formId: number, shiny: boolean): Promise<Result> {
+  return callRpc('add_to_trade_list', { form_id: formId, shiny }, nothing, null);
 }
 
-export async function updateTradeNote(userId: string, formId: number, shiny: boolean, note: string): Promise<Result> {
-  if (!supabase) return { data: null, error: NOT_CONFIGURED };
-  const { error } = await supabase
-    .from('trade_list')
-    .update({ note: note.trim() || null })
-    .match({ user_id: userId, form_id: formId, shiny });
-  return { data: null, error: cleanError(error?.message) };
+export function updateTradeNote(_userId: string, formId: number, shiny: boolean, note: string): Promise<Result> {
+  return callRpc('update_trade_note', { form_id: formId, shiny, note }, nothing, null);
 }
 
-export async function removeFromTradeList(userId: string, formId: number, shiny: boolean): Promise<Result> {
-  if (!supabase) return { data: null, error: NOT_CONFIGURED };
-  const { error } = await supabase.from('trade_list').delete().match({ user_id: userId, form_id: formId, shiny });
-  return { data: null, error: cleanError(error?.message) };
+export function removeFromTradeList(_userId: string, formId: number, shiny: boolean): Promise<Result> {
+  return callRpc('remove_from_trade_list', { form_id: formId, shiny }, nothing, null);
 }

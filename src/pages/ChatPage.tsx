@@ -37,7 +37,7 @@ import {
   type ChatMessage,
 } from '../lib/chat';
 import { getMyFriends, socialName, timeAgo, type FriendEntry } from '../lib/social';
-import { supabase } from '../lib/supabase';
+import { subscribeLive } from '../lib/live';
 
 type SharedPokemon = { formId: number; shiny: boolean };
 
@@ -91,21 +91,18 @@ export function ChatPage() {
 
   // Any message or membership change this user can see refreshes the list.
   useEffect(() => {
-    if (!supabase || !user) return;
-    const client = supabase;
+    if (!user) return;
     let timer: number | undefined;
     const refresh = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => void loadConversations(), 250);
     };
-    const channel = client
-      .channel(`chat-list-${user.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, refresh)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_members' }, refresh)
-      .subscribe();
+    const stop = subscribeLive((event) => {
+      if (event.type === 'message' || event.type === 'members' || event.type === 'reconnected') refresh();
+    });
     return () => {
       window.clearTimeout(timer);
-      void client.removeChannel(channel);
+      stop();
     };
   }, [loadConversations, user]);
 
@@ -259,7 +256,7 @@ function ConversationView({ conversation, initialShare, onChanged, onLeft }: {
   const id = conversation.id;
 
   const membersById = useMemo(() => new Map(members.map((member) => [member.userId, member])), [members]);
-  // Read inside the Realtime callback without resubscribing on every change.
+  // Read inside the live-update callback without resubscribing on every change.
   const membersRef = useRef(membersById);
   membersRef.current = membersById;
 
@@ -291,36 +288,36 @@ function ConversationView({ conversation, initialShare, onChanged, onLeft }: {
 
   // Live updates for this conversation only.
   useEffect(() => {
-    if (!supabase) return;
-    const client = supabase;
-    const channel = client
-      .channel(`chat-${id}`)
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'messages', filter: `conversation_id=eq.${id}` },
-        (payload) => {
-          if (payload.eventType === 'DELETE') return;
-          const incoming = toChatMessage(payload.new as Record<string, unknown>);
-          setMessages((current) => {
-            const index = current.findIndex((message) => message.id === incoming.id);
-            if (index === -1) return [...current, incoming];
-            const next = [...current];
-            next[index] = incoming;
-            return next;
-          });
-          if (payload.eventType === 'INSERT') {
-            if (incoming.kind === 'system' || (incoming.senderId && !membersRef.current.has(incoming.senderId))) void loadMembers();
-            if (document.visibilityState === 'visible') void markRead();
-          }
-        },
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'conversation_members', filter: `conversation_id=eq.${id}` },
-        () => void loadMembers(),
-      )
-      .subscribe();
-    return () => { void client.removeChannel(channel); };
+    const upsert = (incoming: ChatMessage) => {
+      setMessages((current) => {
+        const index = current.findIndex((message) => message.id === incoming.id);
+        if (index === -1) return [...current, incoming].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        const next = [...current];
+        next[index] = incoming;
+        return next;
+      });
+    };
+    return subscribeLive((event) => {
+      if (event.type === 'reconnected') {
+        // Catch up on anything sent while the connection was down.
+        void loadMembers();
+        void fetchMessages(id).then((result) => result.data.forEach(upsert));
+        return;
+      }
+      if (event.type === 'members' && event.conversationId === id) {
+        void loadMembers();
+        return;
+      }
+      if (event.type !== 'message' || event.conversationId !== id) return;
+      const incoming = toChatMessage(event.message);
+      upsert(incoming);
+      // Messages only ever change by being deleted, so anything not deleted
+      // is a new arrival.
+      if (incoming.deletedAt == null) {
+        if (incoming.kind === 'system' || (incoming.senderId && !membersRef.current.has(incoming.senderId))) void loadMembers();
+        if (document.visibilityState === 'visible') void markRead();
+      }
+    });
   }, [id, loadMembers, markRead]);
 
   // Keep the view pinned to the newest message unless the reader scrolled up,

@@ -1,7 +1,8 @@
-import { supabase } from './supabase';
+import { apiCall } from './api';
 
-// Shared plumbing for the lib/ files that talk to Supabase (social, chat,
-// forums, trades, bank). Previously each file carried its own copy.
+// Shared plumbing for the lib/ files that call DeviDex's database functions
+// (social, chat, forums, trades, bank). Since the Cloudflare move these run on
+// the Worker (/api/rpc) rather than Supabase, with the same names and shapes.
 
 export type Result<T = null> = { data: T; error: string | null };
 
@@ -10,7 +11,7 @@ export type Row = Record<string, unknown>;
 
 export const NOT_CONFIGURED = 'Supabase is not configured.';
 
-/** Supabase prefixes database errors with nothing useful; keep the message only. */
+/** Old Postgres errors carried an "ERROR:" prefix; keep the message only. */
 export function cleanError(message: string | undefined | null): string | null {
   if (!message) return null;
   return message.replace(/^.*?ERROR:\s*/, '');
@@ -29,8 +30,7 @@ export async function callRpc<T>(
   map: (data: unknown) => T,
   fallback: T,
 ): Promise<Result<T>> {
-  if (!supabase) return { data: fallback, error: NOT_CONFIGURED };
-  const { data, error } = await supabase.rpc(name, args);
-  if (error) return { data: fallback, error: cleanError(error.message) };
+  const { data, error } = await apiCall<unknown>(name, args, null);
+  if (error) return { data: fallback, error: cleanError(error) };
   return { data: map(data), error: null };
 }

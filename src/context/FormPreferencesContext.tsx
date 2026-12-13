@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { useAuth } from './AuthContext';
 import { supabase } from '../lib/supabase';
+import { apiCall } from '../lib/api';
 import {
   COLLECTION_PRESETS,
   getPreset,
@@ -170,18 +171,14 @@ export function FormPreferencesProvider({ children }: { children: ReactNode }) {
     setLoading(true);
     setSaveError(null);
 
-    const [viewsResult, legacyResult] = await Promise.all([
-      supabase
-        .from('user_collection_views')
-        .select('id, name, preset_id, goal, is_active, include_regional, include_alternate, include_pattern, include_gender, include_battle, include_special, created_at, updated_at')
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: true }),
-      supabase
-        .from('user_form_preferences')
-        .select('include_regional, include_alternate, include_pattern, include_gender, include_battle, include_special')
-        .eq('user_id', user.id)
-        .maybeSingle(),
-    ]);
+    // One call returns both the saved setups and the v0.9 preference mirror.
+    const setup = await apiCall<{ views: RawCollectionView[]; preferences: RawPreferenceRow | null } | null>(
+      'get_my_collection_setup',
+      undefined,
+      null,
+    );
+    const viewsResult = { data: setup.data?.views ?? [], error: setup.error ? { message: setup.error } : null };
+    const legacyResult = { data: setup.data?.preferences ?? null, error: null as { message: string } | null };
 
     // Ignore a slow response from the account that was active before a
     // sign-in/sign-out change. Otherwise old settings can briefly win a race.
@@ -228,9 +225,9 @@ export function FormPreferencesProvider({ children }: { children: ReactNode }) {
   ) => {
     if (!user || !supabase) return;
 
-    // One RPC updates the active saved view and the v0.9 compatibility mirror
-    // in a single PostgreSQL transaction. No half-saved collection rules.
-    const { error } = await supabase.rpc('update_own_active_collection_definition', {
+    // One call updates the active saved view and the v0.9 compatibility mirror
+    // in a single D1 batch. No half-saved collection rules.
+    const { error } = await apiCall('update_own_active_collection_definition', {
       p_preset_id: nextPresetId,
       p_goal: nextGoal,
       p_include_regional: nextPreferences.regional,
@@ -239,9 +236,9 @@ export function FormPreferencesProvider({ children }: { children: ReactNode }) {
       p_include_gender: nextPreferences.gender,
       p_include_battle: nextPreferences.battle,
       p_include_special: nextPreferences.special,
-    });
+    }, null);
 
-    if (error) throw new Error(error.message);
+    if (error) throw new Error(error);
   }, [user]);
 
   const commitDefinition = useCallback(async (
@@ -318,10 +315,8 @@ export function FormPreferencesProvider({ children }: { children: ReactNode }) {
     setSaving(true);
 
     try {
-      const { error } = await supabase.rpc('activate_own_collection_view', {
-        candidate: collectionId,
-      });
-      if (error) throw new Error(error.message);
+      const { error } = await apiCall('activate_own_collection_view', { candidate: collectionId }, null);
+      if (error) throw new Error(error);
 
       setCollections((current) => current.map((collection) => ({
         ...collection,
@@ -345,30 +340,20 @@ export function FormPreferencesProvider({ children }: { children: ReactNode }) {
     setSaving(true);
 
     try {
-      const { data, error } = await supabase
-        .from('user_collection_views')
-        .insert({
-          user_id: user.id,
-          name: cleanName,
-          preset_id: presetId,
-          goal,
-          ...preferencesToRow(preferences),
-          is_active: false,
-        })
-        .select('id, name, preset_id, goal, is_active, include_regional, include_alternate, include_pattern, include_gender, include_battle, include_special, created_at, updated_at')
-        .single();
+      // Saves the setup and makes it the active one, in one call.
+      const { data, error } = await apiCall<RawCollectionView | null>('create_collection_view', {
+        name: cleanName,
+        preset_id: presetId,
+        goal,
+        ...preferencesToRow(preferences),
+      }, null);
 
-      if (error) throw new Error(error.message);
+      if (error || !data) throw new Error(error ?? 'Could not create that collection.');
       const created = normalizeCollection(data as RawCollectionView);
       setCollections((current) => [...current, created]);
 
-      // Creating a setup makes it active immediately, which matches what a
-      // human means by “save this as Shiny Forms” rather better than hiding it.
-      const { error: activationError } = await supabase.rpc('activate_own_collection_view', {
-        candidate: created.id,
-      });
-      if (activationError) throw new Error(activationError.message);
-
+      // Creating a setup makes it active immediately (the Worker already did),
+      // which matches what a human means by “save this as Shiny Forms”.
       setCollections((current) => current.map((collection) => ({
         ...collection,
         isActive: collection.id === created.id,
@@ -389,12 +374,8 @@ export function FormPreferencesProvider({ children }: { children: ReactNode }) {
     setSaveError(null);
     setSaving(true);
     try {
-      const { error } = await supabase
-        .from('user_collection_views')
-        .update({ name: cleanName })
-        .eq('id', activeCollection.id)
-        .eq('user_id', user.id);
-      if (error) throw new Error(error.message);
+      const { error } = await apiCall('rename_collection_view', { id: activeCollection.id, name: cleanName }, null);
+      if (error) throw new Error(error);
 
       setCollections((current) => current.map((collection) =>
         collection.id === activeCollection.id ? { ...collection, name: cleanName } : collection,
@@ -418,12 +399,8 @@ export function FormPreferencesProvider({ children }: { children: ReactNode }) {
     setSaveError(null);
     setSaving(true);
     try {
-      const { error } = await supabase
-        .from('user_collection_views')
-        .delete()
-        .eq('id', collectionId)
-        .eq('user_id', user.id);
-      if (error) throw new Error(error.message);
+      const { error } = await apiCall('delete_collection_view', { id: collectionId }, null);
+      if (error) throw new Error(error);
       setCollections((current) => current.filter((collection) => collection.id !== collectionId));
     } catch (error) {
       const message = friendlyCollectionError(error, 'Could not delete that collection.');

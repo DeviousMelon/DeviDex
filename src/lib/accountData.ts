@@ -1,5 +1,6 @@
 import type { User } from '@supabase/supabase-js';
-import { supabase } from './supabase';
+import { apiCall } from './api';
+import { loadGameRows } from './staticData';
 import type { CollectionGoal, CollectionPresetId, UserProfile } from '../types';
 
 const BACKUP_FORMAT = 'devidex-backup';
@@ -331,11 +332,10 @@ async function parseBackupFile(file: File) {
  * Email, HOME code and privacy settings remain deliberately excluded.
  */
 export async function buildAccountBackup(user: User, profile: UserProfile | null): Promise<DeviDexBackupV4> {
-  if (!supabase) throw new Error('Supabase is not configured.');
   if (!user.id) throw new Error('You must be signed in to create a backup.');
 
-  const { data, error } = await supabase.rpc('export_own_collection_v4');
-  if (error) throw new Error(error.message);
+  const { data, error } = await apiCall<unknown>('export_own_collection_v4', undefined, null);
+  if (error) throw new Error(error);
 
   const payload = (data ?? {}) as ExportRpcPayloadV4;
   const backup: DeviDexBackupV4 = {
@@ -436,79 +436,29 @@ export async function inspectBackupFile(file: File): Promise<BackupPreview> {
  * Replace reproduces the selected backup and remains transactional in SQL.
  */
 export async function restoreBackup(file: File, userId: string, mode: 'merge' | 'replace') {
-  if (!supabase) throw new Error('Supabase is not configured.');
   if (!userId) throw new Error('You must be signed in to restore a backup.');
 
   const backup = await parseBackupFile(file);
 
-  if (backup.version === 1) {
-    const { data, error } = await supabase.rpc('restore_own_collection', {
-      national_rows: backup.national_progress,
-      game_rows: backup.game_progress,
-      replace_existing: mode === 'replace',
-    });
-    if (error) throw new Error(error.message);
-    const first = Array.isArray(data) ? data[0] : data;
-    return {
-      nationalRows: Number(first?.national_count ?? backup.national_progress.length),
-      gameRows: Number(first?.game_count ?? backup.game_progress.length),
-      gameFormRows: 0,
-      collectionRows: 0,
-      version: 1 as const,
-    };
-  }
-
-  if (backup.version === 2) {
-    const { data, error } = await supabase.rpc('restore_own_collection_v2', {
-      national_rows: backup.national_progress,
-      game_rows: backup.game_progress,
-      replace_existing: mode === 'replace',
-    });
-    if (error) throw new Error(error.message);
-    const first = Array.isArray(data) ? data[0] : data;
-    return {
-      nationalRows: Number(first?.national_count ?? backup.national_progress.length),
-      gameRows: Number(first?.game_count ?? backup.game_progress.length),
-      gameFormRows: 0,
-      collectionRows: 0,
-      version: 2 as const,
-    };
-  }
-
-  if (backup.version === 3) {
-    const { data, error } = await supabase.rpc('restore_own_collection_v3', {
-      national_rows: backup.national_progress,
-      game_rows: backup.game_progress,
-      collection_rows: backup.collection_views,
-      replace_existing: mode === 'replace',
-    });
-    if (error) throw new Error(error.message);
-    const first = Array.isArray(data) ? data[0] : data;
-    return {
-      nationalRows: Number(first?.national_count ?? backup.national_progress.length),
-      gameRows: Number(first?.game_count ?? backup.game_progress.length),
-      gameFormRows: 0,
-      collectionRows: Number(first?.collection_count ?? backup.collection_views.length),
-      version: 3 as const,
-    };
-  }
-
-  const { data, error } = await supabase.rpc('restore_own_collection_v4', {
+  // One Worker function restores every version, reading each the way its
+  // own Postgres function did, and writes everything in one D1 batch.
+  const { data, error } = await apiCall<unknown>('restore_collection', {
+    version: backup.version,
+    replace_existing: mode === 'replace',
     national_rows: backup.national_progress,
     game_rows: backup.game_progress,
-    game_form_rows: backup.game_form_progress,
-    collection_rows: backup.collection_views,
-    replace_existing: mode === 'replace',
-  });
-  if (error) throw new Error(error.message);
-  const first = Array.isArray(data) ? data[0] : data;
+    collection_rows: backup.version === 3 || backup.version === 4 ? backup.collection_views : undefined,
+    game_form_rows: backup.version === 4 ? backup.game_form_progress : undefined,
+  }, null);
+  if (error) throw new Error(error);
+  const first = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | undefined;
 
   return {
     nationalRows: Number(first?.national_count ?? backup.national_progress.length),
     gameRows: Number(first?.game_count ?? backup.game_progress.length),
-    gameFormRows: Number(first?.game_form_count ?? backup.game_form_progress.length),
-    collectionRows: Number(first?.collection_count ?? backup.collection_views.length),
-    version: 4 as const,
+    gameFormRows: backup.version === 4 ? Number(first?.game_form_count ?? backup.game_form_progress.length) : 0,
+    collectionRows: backup.version === 3 || backup.version === 4 ? Number(first?.collection_count ?? backup.collection_views.length) : 0,
+    version: backup.version,
   };
 }
 
@@ -524,37 +474,24 @@ export type ClearScope =
   | { kind: 'all' };
 
 /** Games the signed-in person has started a Game Dex for. */
-export async function listProgressGames(userId: string): Promise<ProgressGame[]> {
-  if (!supabase) throw new Error('Supabase is not configured.');
-  const { data: activity, error } = await supabase.from('game_dex_activity').select('game_id').eq('user_id', userId);
-  if (error) throw new Error(error.message);
-  const ids = [...new Set((activity ?? []).map((row) => row.game_id as number))];
+export async function listProgressGames(_userId: string): Promise<ProgressGame[]> {
+  const { data: activity, error } = await apiCall<Array<{ game_id: number }>>('get_my_game_dex_activity', undefined, []);
+  if (error) throw new Error(error);
+  const ids = [...new Set(activity.map((row) => row.game_id))];
   if (!ids.length) return [];
-  const { data: games, error: gamesError } = await supabase.from('games').select('id, name, release_order').in('id', ids).order('release_order');
-  if (gamesError) throw new Error(gamesError.message);
-  return (games ?? []).map((game) => ({ id: game.id as number, name: game.name as string }));
+  const wanted = new Set(ids);
+  const games = (await loadGameRows()).filter((game) => wanted.has(game.id)).sort((a, b) => a.release_order - b.release_order);
+  return games.map((game) => ({ id: game.id, name: game.name }));
 }
 
 /**
- * Deletes the person's own progress rows (RLS only allows their own). Saved
- * collection setups, trade lists and the profile are left alone.
+ * Deletes the person's own progress (the Worker only ever touches theirs).
+ * Saved collection setups, trade lists and the profile are left alone.
  */
-export async function clearProgress(userId: string, scope: ClearScope) {
-  const client = supabase;
-  if (!client) throw new Error('Supabase is not configured.');
-
-  const run = async (table: string, gameId?: number) => {
-    let query = client.from(table).delete().eq('user_id', userId);
-    if (gameId != null) query = query.eq('game_id', gameId);
-    const { error } = await query;
-    if (error) throw new Error(error.message);
-  };
-
-  if (scope.kind === 'national' || scope.kind === 'all') await run('collection_progress');
-  if (scope.kind === 'game' || scope.kind === 'all') {
-    const gameId = scope.kind === 'game' ? scope.gameId : undefined;
-    await run('game_collection_progress', gameId);
-    await run('game_form_collection_progress', gameId);
-    await run('game_dex_activity', gameId);
-  }
+export async function clearProgress(_userId: string, scope: ClearScope) {
+  const { error } = await apiCall('clear_my_progress', {
+    scope: scope.kind,
+    game_id: scope.kind === 'game' ? scope.gameId : undefined,
+  }, null);
+  if (error) throw new Error(error);
 }

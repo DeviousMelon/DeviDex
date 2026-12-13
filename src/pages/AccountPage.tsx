@@ -14,6 +14,7 @@ import {
 } from '../lib/accountData';
 import { isUsernameAvailable, profileAvatarUrl, usernameProblem } from '../lib/profile';
 import { supabase } from '../lib/supabase';
+import { apiCall } from '../lib/api';
 
 type Availability = 'idle' | 'checking' | 'available' | 'taken' | 'current' | 'invalid';
 
@@ -194,26 +195,22 @@ export function AccountPage() {
     }
 
     const cleanFriendCode = homeFriendCode.trim().toUpperCase() || null;
-    const { error } = await supabase
-      .from('profiles')
-      .update({
-        username: trimmedUsername,
-        display_name: displayName.trim() || null,
-        avatar_path: avatarPath,
-        home_friend_code: cleanFriendCode,
-        home_friend_code_public: profilePublic && cleanFriendCode ? homeFriendCodePublic : false,
-        profile_public: profilePublic,
-        collection_public: profilePublic ? collectionPublic : false,
-        // Only sent once the v1.8 migration has added the column.
-        ...(profile && 'collection_friends_visible' in profile ? { collection_friends_visible: collectionFriendsVisible } : {}),
-      })
-      .eq('id', user.id);
+    const { error } = await apiCall('update_my_profile', {
+      username: trimmedUsername,
+      display_name: displayName.trim() || null,
+      avatar_path: avatarPath,
+      home_friend_code: cleanFriendCode,
+      home_friend_code_public: profilePublic && cleanFriendCode ? homeFriendCodePublic : false,
+      profile_public: profilePublic,
+      collection_public: profilePublic ? collectionPublic : false,
+      collection_friends_visible: collectionFriendsVisible,
+    }, null);
 
     setSavingProfile(false);
 
     if (error) {
-      if (error.code === '23505') setProfileMessage('That username was just taken. Try another one.');
-      else setProfileMessage(error.message);
+      if (error.includes('already taken')) setProfileMessage('That username was just taken. Try another one.');
+      else setProfileMessage(error);
       return;
     }
 

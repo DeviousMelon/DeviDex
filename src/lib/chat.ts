@@ -1,9 +1,8 @@
-import { supabase } from './supabase';
-import { callRpc, cleanError, NOT_CONFIGURED, nothing, rows, type Result, type Row } from './rpc';
+import { callRpc, nothing, rows, type Result, type Row } from './rpc';
 import { toSocialUser, type SocialUser } from './social';
 
-// Wrappers around the v1.7/v1.8 chat functions. Reading messages uses the
-// table directly (RLS limits it to members); every write is a database function.
+// Wrappers around the v1.7/v1.8 chat functions, served by the Worker. Only
+// members can read a chat's messages; every write is a database function.
 
 export interface ChatConversation {
   id: string;
@@ -91,19 +90,13 @@ export function getConversationMembers(conversationId: string) {
 export const MESSAGE_PAGE_SIZE = 50;
 
 /** Newest-last page of messages, optionally older than a given timestamp. */
-export async function fetchMessages(conversationId: string, before?: string): Promise<Result<ChatMessage[]>> {
-  if (!supabase) return { data: [], error: NOT_CONFIGURED };
-  let query = supabase
-    .from('messages')
-    .select('id, conversation_id, sender_id, kind, body, created_at, deleted_at, pokemon_form_id, pokemon_shiny')
-    .eq('conversation_id', conversationId)
-    .order('created_at', { ascending: false })
-    .limit(MESSAGE_PAGE_SIZE);
-  if (before) query = query.lt('created_at', before);
-
-  const { data, error } = await query;
-  if (error) return { data: [], error: cleanError(error.message) };
-  return { data: rows(data).map(toChatMessage).reverse(), error: null };
+export function fetchMessages(conversationId: string, before?: string): Promise<Result<ChatMessage[]>> {
+  return callRpc<ChatMessage[]>(
+    'get_messages',
+    { conversation: conversationId, before: before ?? null, page_limit: MESSAGE_PAGE_SIZE },
+    (data) => rows(data).map(toChatMessage),
+    [],
+  );
 }
 
 export function startDirectConversation(username: string) {
@@ -154,7 +147,6 @@ export function markConversationRead(conversationId: string) {
 
 /** Ids of people you blocked, so their group-chat messages can be hidden. */
 export async function getMyBlockedIds(): Promise<Set<string>> {
-  if (!supabase) return new Set();
-  const { data } = await supabase.from('user_blocks').select('blocked_id');
-  return new Set(rows(data).map((row) => String(row.blocked_id)));
+  const result = await callRpc<string[]>('get_my_blocked_ids', undefined, (data) => (Array.isArray(data) ? data.map(String) : []), []);
+  return new Set(result.data);
 }
